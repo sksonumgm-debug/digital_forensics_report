@@ -1,0 +1,4 @@
+{$AI_DFIR_DOMAIN:localhost} {
+	encode gzip
+	reverse_proxy app:5000
+}

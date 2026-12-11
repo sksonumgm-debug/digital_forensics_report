@@ -609,3 +609,12 @@ details summary { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
+
+.operations-actions { margin: 14px 0; }
+:root[data-theme="dark"] .network-visual { border-color: var(--line); background: var(--surface-muted); }
+:root[data-theme="dark"] .flow-line { stroke: #5b7a90; }
+:root[data-theme="dark"] .flow-line.high { stroke: #f87171; }
+:root[data-theme="dark"] .flow-node { fill: #1f2937; stroke: #8fbcd8; }
+:root[data-theme="dark"] .flow-node.destination { fill: #3b2a30; stroke: #f87171; }
+:root[data-theme="dark"] .flow-label { fill: #e5e7eb; }
+:root[data-theme="dark"] .flow-detail { fill: #b5bdc9; }

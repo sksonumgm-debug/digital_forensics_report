@@ -1,5 +1,7 @@
+import hashlib
 import sqlite3
 import json
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -219,12 +221,25 @@ def init_db(db_path):
             updated_at TEXT NOT NULL,
             FOREIGN KEY(case_id) REFERENCES cases(id)
         );
+        CREATE TABLE IF NOT EXISTS backup_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            backup_id TEXT NOT NULL DEFAULT '',
+            trigger TEXT NOT NULL CHECK(trigger IN ('manual', 'scheduled')),
+            actor TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('running', 'complete', 'failed')),
+            started_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL DEFAULT '',
+            file_count INTEGER NOT NULL DEFAULT 0,
+            anchored_cases INTEGER NOT NULL DEFAULT 0,
+            error TEXT NOT NULL DEFAULT ''
+        );
         """)
         _ensure_column(conn, "cases", "status", "TEXT NOT NULL DEFAULT 'Open'")
         _ensure_column(conn, "cases", "priority", "TEXT NOT NULL DEFAULT 'Routine'")
         _ensure_column(conn, "cases", "assignee", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "cases", "tags", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "cases", "owner_id", "INTEGER REFERENCES users(id)")
+        _ensure_column(conn, "cases", "contamination", "REAL NOT NULL DEFAULT 0.1")
         _ensure_column(conn, "users", "email", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "users", "disabled", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "users", "totp_secret", "TEXT NOT NULL DEFAULT ''")
@@ -242,6 +257,13 @@ def init_db(db_path):
         _ensure_column(conn, "audit", "actor", "TEXT NOT NULL DEFAULT 'Unattributed legacy action'")
         _ensure_column(conn, "audit", "previous_hash", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "audit", "entry_hash", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "packet_captures", "analysis_status", "TEXT NOT NULL DEFAULT 'complete'")
+        _ensure_column(conn, "packet_captures", "last_error", "TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "UPDATE backup_runs SET status='failed', completed_at=?, "
+            "error='Interrupted by an application restart.' WHERE status='running'",
+            (now(),),
+        )
         _backfill_audit_hashes(conn)
 
 
@@ -262,7 +284,6 @@ def _audit_entry_hash(row, previous_hash):
         "previous_hash": previous_hash,
     }
     serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    import hashlib
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
@@ -500,8 +521,11 @@ def get_user_by_email(db_path, email):
         return dict(row) if row else None
 
 
+JOB_TYPES = {"image_analysis", "image_recovery", "pcap_analysis"}
+
+
 def enqueue_background_job(db_path, job_type, case_id, image_id, actor):
-    if job_type not in {"image_analysis", "image_recovery"}:
+    if job_type not in JOB_TYPES:
         raise ValueError("Unsupported background job type.")
     with connect(db_path) as conn:
         cursor = conn.execute(
@@ -554,6 +578,11 @@ def recover_background_jobs(db_path):
             elif job["job_type"] == "image_recovery":
                 conn.execute(
                     "UPDATE disk_images SET recovery_status='queued' WHERE id=?",
+                    (job["image_id"],),
+                )
+            elif job["job_type"] == "pcap_analysis":
+                conn.execute(
+                    "UPDATE packet_captures SET analysis_status='queued' WHERE id=?",
                     (job["image_id"],),
                 )
         return rows_to_dicts(conn.execute(
@@ -625,19 +654,81 @@ def get_disk_image(db_path, image_id):
         row = conn.execute("SELECT * FROM disk_images WHERE id=?", (image_id,)).fetchone()
         return dict(row) if row else None
 
+def _event_identity(evidence_name, timestamp, source_ip, event_type, username, original_message):
+    return hashlib.sha256(json.dumps(
+        [evidence_name or "", timestamp or "", source_ip or "", event_type or "",
+         username or "", original_message or ""],
+        ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _occurrence_keys(identities):
+    seen = Counter()
+    keys = []
+    for identity in identities:
+        keys.append((identity, seen[identity]))
+        seen[identity] += 1
+    return keys
+
+
 def add_events(db_path, case_id, events):
+    """Replace a case's log findings and carry analyst labels over to the same source records.
+
+    A record is matched by its evidence file, timestamp, source, type, user and source text,
+    plus its position among identical records; evidence is hash-verified before analysis, so
+    an unchanged file always yields the same records in the same order.
+    """
     with connect(db_path) as conn:
-        conn.execute("DELETE FROM events WHERE case_id=?", (case_id,))
+        previous = conn.execute("""
+            SELECT events.evidence_name, events.timestamp, events.source_ip, events.event_type,
+                events.username, events.details, finding_feedback.decision, finding_feedback.note,
+                finding_feedback.actor, finding_feedback.updated_at
+            FROM events LEFT JOIN finding_feedback ON finding_feedback.event_id=events.id
+            WHERE events.case_id=? ORDER BY events.id
+        """, (case_id,)).fetchall()
+        identities = []
+        for row in previous:
+            try:
+                original = (json.loads(row["details"] or "{}") or {}).get("original_message", "")
+            except (json.JSONDecodeError, AttributeError):
+                original = ""
+            identities.append(_event_identity(
+                row["evidence_name"], row["timestamp"], row["source_ip"],
+                row["event_type"], row["username"], original,
+            ))
+        labels = {
+            key: row for key, row in zip(_occurrence_keys(identities), previous)
+            if row["decision"]
+        }
         conn.execute("DELETE FROM finding_feedback WHERE case_id=?", (case_id,))
+        conn.execute("DELETE FROM events WHERE case_id=?", (case_id,))
+        new_keys = _occurrence_keys(
+            _event_identity(
+                e.get("evidence_name", ""), e.get("timestamp"), e.get("source_ip", ""),
+                e.get("event_type", "event"), e.get("username", ""),
+                (e.get("details") or {}).get("original_message", ""),
+            )
+            for e in events
+        )
         inserted_ids = []
-        for e in events:
+        preserved = 0
+        for e, key in zip(events, new_keys):
             cur = conn.execute("""INSERT INTO events(case_id,timestamp,severity,event_type,source_ip,username,summary,evidence_name,details)
                             VALUES(?,?,?,?,?,?,?,?,?)""",
                          (case_id, e.get("timestamp"), e.get("severity","info"), e.get("event_type","event"),
                           e.get("source_ip",""), e.get("username",""), e.get("summary",""),
                           e.get("evidence_name",""), json.dumps(e.get("details",{}), ensure_ascii=False)))
             inserted_ids.append(cur.lastrowid)
-        return inserted_ids
+            label = labels.get(key)
+            if label:
+                conn.execute(
+                    "INSERT INTO finding_feedback(event_id,case_id,decision,note,actor,updated_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (cur.lastrowid, case_id, label["decision"], label["note"],
+                     label["actor"], label["updated_at"]),
+                )
+                preserved += 1
+        return inserted_ids, preserved
 
 def add_audit(db_path, case_id, action, details, actor="Unattributed local action"):
     with connect(db_path) as conn:
@@ -660,19 +751,63 @@ def add_audit(db_path, case_id, action, details, actor="Unattributed local actio
 
 
 def verify_audit_chain(db_path):
-    valid = True
+    first_broken = None
     count = 0
     with connect(db_path) as conn:
         previous_by_case = {}
-        rows = conn.execute("SELECT * FROM audit ORDER BY case_id, id").fetchall()
+        rows = conn.execute("SELECT * FROM audit ORDER BY id").fetchall()
         for row in rows:
             count += 1
             previous = previous_by_case.get(row["case_id"], "")
-            expected_hash = _audit_entry_hash(row, previous)
-            if row["previous_hash"] != previous or row["entry_hash"] != expected_hash:
-                valid = False
+            if first_broken is None:
+                if row["previous_hash"] != previous:
+                    first_broken = {
+                        "id": row["id"], "case_id": row["case_id"],
+                        "reason": "Its link to the previous record does not match; an earlier "
+                                  "record of this case was deleted, inserted or edited.",
+                    }
+                elif row["entry_hash"] != _audit_entry_hash(row, previous):
+                    first_broken = {
+                        "id": row["id"], "case_id": row["case_id"],
+                        "reason": "Its stored hash does not match its contents; the record was edited.",
+                    }
             previous_by_case[row["case_id"]] = row["entry_hash"]
-    return {"valid": valid, "entries": count}
+    return {"valid": first_broken is None, "entries": count, "first_broken": first_broken}
+
+
+def get_audit_chain_heads(db_path):
+    with connect(db_path) as conn:
+        rows = conn.execute("""
+            SELECT case_id, COUNT(*) AS entries, MAX(id) AS last_id FROM audit GROUP BY case_id
+        """).fetchall()
+        heads = {}
+        for row in rows:
+            head = conn.execute(
+                "SELECT entry_hash FROM audit WHERE id=?", (row["last_id"],)
+            ).fetchone()["entry_hash"]
+            heads[str(row["case_id"])] = {
+                "entries": row["entries"], "last_id": row["last_id"], "head": head,
+            }
+        return heads
+
+
+def verify_audit_anchor(db_path, anchor):
+    """Compare the live audit chains with heads anchored outside the database."""
+    mismatches = []
+    with connect(db_path) as conn:
+        for case_id, expected in sorted(anchor.items(), key=lambda item: int(item[0])):
+            row = conn.execute(
+                "SELECT entry_hash, (SELECT COUNT(*) FROM audit a WHERE a.case_id=audit.case_id "
+                "AND a.id<=audit.id) AS position FROM audit WHERE id=? AND case_id=?",
+                (int(expected["last_id"]), int(case_id)),
+            ).fetchone()
+            if row is None:
+                mismatches.append({"case_id": int(case_id), "reason": "The anchored record no longer exists."})
+            elif row["entry_hash"] != expected["head"]:
+                mismatches.append({"case_id": int(case_id), "reason": "The anchored record's hash has changed."})
+            elif row["position"] != int(expected["entries"]):
+                mismatches.append({"case_id": int(case_id), "reason": "Records before the anchored record were added or removed."})
+    return mismatches
 
 
 def get_recent_audit_entries(db_path, limit=200):
@@ -704,7 +839,7 @@ def get_custody_events(db_path, case_id):
         ).fetchall())
 
 def update_case(db_path, case_id, **fields):
-    allowed = {"status", "priority", "assignee", "tags"}
+    allowed = {"status", "priority", "assignee", "tags", "contamination"}
     if not fields or not fields.keys() <= allowed:
         raise ValueError("Unsupported case update.")
     assignments = ", ".join(f"{field}=?" for field in fields)
@@ -725,29 +860,42 @@ def get_case_notes(db_path, case_id):
             (case_id,),
         ).fetchall())
 
-def add_packet_capture(db_path, case_id, original_name, stored_name, sha256,
-                       size_bytes, packet_count, summary):
+def add_packet_capture(db_path, case_id, original_name, stored_name, sha256, size_bytes):
     with connect(db_path) as conn:
         cursor = conn.execute("""INSERT INTO packet_captures(
-            case_id,original_name,stored_name,sha256,size_bytes,packet_count,summary_json,uploaded_at
-        ) VALUES(?,?,?,?,?,?,?,?)""", (
-            case_id, original_name, stored_name, sha256, size_bytes, packet_count,
-            json.dumps(summary, ensure_ascii=False), now(),
+            case_id,original_name,stored_name,sha256,size_bytes,packet_count,summary_json,
+            uploaded_at,analysis_status
+        ) VALUES(?,?,?,?,?,0,'{}',?,'queued')""", (
+            case_id, original_name, stored_name, sha256, size_bytes, now(),
         ))
         return cursor.lastrowid
 
-def get_packet_captures(db_path, case_id):
-    with connect(db_path) as conn:
-        captures = rows_to_dicts(conn.execute(
-            "SELECT * FROM packet_captures WHERE case_id=? ORDER BY id DESC",
-            (case_id,),
-        ).fetchall())
-        for capture in captures:
-            capture["summary"] = json.loads(capture.pop("summary_json"))
-        return captures
 
-def add_network_events(db_path, case_id, capture_id, events):
+def get_packet_capture(db_path, capture_id):
     with connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM packet_captures WHERE id=?", (capture_id,)).fetchone()
+        if not row:
+            return None
+        capture = dict(row)
+        capture["summary"] = json.loads(capture.pop("summary_json"))
+        return capture
+
+
+def update_packet_capture(db_path, capture_id, **fields):
+    allowed = {"analysis_status", "last_error"}
+    if not fields or not fields.keys() <= allowed:
+        raise ValueError("Unsupported packet-capture update.")
+    assignments = ", ".join(f"{name}=?" for name in fields)
+    with connect(db_path) as conn:
+        conn.execute(f"UPDATE packet_captures SET {assignments} WHERE id=?", (*fields.values(), capture_id))
+
+
+def complete_packet_capture(db_path, case_id, capture_id, packet_count, summary, events):
+    """Store a capture's analysis and its findings in one transaction."""
+    with connect(db_path) as conn:
+        conn.execute("DELETE FROM network_feedback WHERE network_event_id IN "
+                     "(SELECT id FROM network_events WHERE capture_id=?)", (capture_id,))
+        conn.execute("DELETE FROM network_events WHERE capture_id=?", (capture_id,))
         inserted_ids = []
         for event in events:
             cursor = conn.execute("""INSERT INTO network_events(
@@ -760,7 +908,22 @@ def add_network_events(db_path, case_id, capture_id, events):
                 event.get("summary", ""), json.dumps(event.get("details", {}), ensure_ascii=False),
             ))
             inserted_ids.append(cursor.lastrowid)
+        conn.execute(
+            "UPDATE packet_captures SET packet_count=?, summary_json=?, analysis_status='complete', "
+            "last_error='' WHERE id=?",
+            (packet_count, json.dumps(summary, ensure_ascii=False), capture_id),
+        )
         return inserted_ids
+
+def get_packet_captures(db_path, case_id):
+    with connect(db_path) as conn:
+        captures = rows_to_dicts(conn.execute(
+            "SELECT * FROM packet_captures WHERE case_id=? ORDER BY id DESC",
+            (case_id,),
+        ).fetchall())
+        for capture in captures:
+            capture["summary"] = json.loads(capture.pop("summary_json"))
+        return captures
 
 def get_network_events(db_path, case_id):
     with connect(db_path) as conn:
@@ -956,3 +1119,64 @@ def get_events(db_path, case_id):
 def get_audit(db_path, case_id):
     with connect(db_path) as conn:
         return rows_to_dicts(conn.execute("SELECT * FROM audit WHERE case_id=? ORDER BY id DESC LIMIT 100", (case_id,)).fetchall())
+
+
+def start_backup_run(db_path, trigger, actor):
+    with connect(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO backup_runs(trigger,actor,status,started_at) "
+            "SELECT ?,?,'running',? WHERE NOT EXISTS "
+            "(SELECT 1 FROM backup_runs WHERE status='running')",
+            (trigger, actor, now()),
+        )
+        return cursor.lastrowid if cursor.rowcount == 1 else None
+
+
+def finish_backup_run(db_path, run_id, status, backup_id="", file_count=0, anchored_cases=0, error=""):
+    if status not in {"complete", "failed"}:
+        raise ValueError("Unsupported backup status.")
+    with connect(db_path) as conn:
+        conn.execute(
+            "UPDATE backup_runs SET status=?, backup_id=?, file_count=?, anchored_cases=?, "
+            "error=?, completed_at=? WHERE id=?",
+            (status, backup_id, file_count, anchored_cases, error[:2000], now(), run_id),
+        )
+
+
+def get_backup_runs(db_path, limit=50):
+    with connect(db_path) as conn:
+        return rows_to_dicts(conn.execute(
+            "SELECT * FROM backup_runs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall())
+
+
+INTEGRITY_VERIFIED_ACTIONS = (
+    "INTEGRITY_VERIFICATION_PASSED", "INTEGRITY_VERIFIED_PRE_ANALYSIS",
+    "INTEGRITY_VERIFIED_POST_ANALYSIS", "INTEGRITY_VERIFIED_PRE_RECOVERY",
+    "INTEGRITY_VERIFIED_POST_RECOVERY",
+)
+INTEGRITY_FAILED_ACTIONS = (
+    "INTEGRITY_VERIFICATION_FAILED", "PRE_ANALYSIS_INTEGRITY_FAILED",
+    "POST_ANALYSIS_INTEGRITY_FAILED", "PRE_RECOVERY_INTEGRITY_FAILED",
+    "POST_RECOVERY_INTEGRITY_FAILED", "EVIDENCE_EXPORT_BLOCKED_HASH_MISMATCH",
+    "PCAP_EXPORT_BLOCKED_HASH_MISMATCH", "IMAGE_EXPORT_BLOCKED_HASH_MISMATCH",
+)
+
+
+def get_integrity_status(db_path, case_id):
+    """Latest integrity outcome per evidence item, keyed as 'type:id'."""
+    actions = INTEGRITY_VERIFIED_ACTIONS + INTEGRITY_FAILED_ACTIONS
+    placeholders = ",".join("?" for _ in actions)
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT evidence_type, evidence_id, action FROM custody_events "
+            f"WHERE case_id=? AND action IN ({placeholders}) ORDER BY id DESC",
+            (case_id, *actions),
+        ).fetchall()
+    status = {}
+    for row in rows:
+        status.setdefault(
+            f"{row['evidence_type']}:{row['evidence_id']}",
+            "Verified" if row["action"] in INTEGRITY_VERIFIED_ACTIONS else "Failed",
+        )
+    return status

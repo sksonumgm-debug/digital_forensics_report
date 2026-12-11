@@ -190,7 +190,8 @@ def analyze_pcap(path):
             "severity": severity,
         })
 
-    for (source, destination, minute), byte_count in list(spike_windows)[:MAX_FINDINGS]:
+    for source, destination, minute in sorted(spike_windows)[:MAX_FINDINGS]:
+        byte_count = traffic_windows[(source, destination, minute)]
         timestamp = _iso_timestamp(minute * 60)
         events.append({
             "timestamp": timestamp,

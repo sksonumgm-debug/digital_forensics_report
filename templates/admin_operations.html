@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827"><meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>Operations | AI-DFIR</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="{{ url_for('index') }}"><span class="brand-mark">A</span><span>AI-DFIR <small>INVESTIGATION WORKSPACE</small></span></a>
+  <div class="topbar-right"><span class="top-status">ADMINISTRATION</span><a class="user-profile-link" href="{{ url_for('profile') }}" aria-label="View or edit profile for {{ current_user.username }}"><span class="profile-avatar" aria-hidden="true">{{ current_user.username[0]|upper }}</span><span class="user-profile-name">{{ current_user.username }}</span><span class="profile-link-hint">Profile</span></a><button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to light theme">☼ <span>Light mode</span></button><a class="back-link" href="{{ url_for('index') }}">Workspace</a></div>
+</header>
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}<div class="flash-list">{% for category, message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}
+  {% endwith %}
+  <section class="hero"><div><p class="eyebrow">ADMINISTRATOR / OPERATIONS</p><h1>Integrations and backups.</h1><p class="muted">External services are enabled only through server environment variables. Secrets are never shown here.</p></div><div class="admin-actions"><a class="button secondary" href="{{ url_for('admin_accounts') }}">Manage accounts</a><a class="button secondary" href="{{ url_for('admin_audit_integrity') }}">Audit integrity</a></div></section>
+  <section class="panel"><div class="section-head"><div><p class="eyebrow">CONFIGURATION</p><h2>Integration status</h2></div></div>
+    <div class="table-wrap"><table id="integration-table"><thead><tr><th>Service</th><th>Status</th><th>Details</th><th>Setting</th></tr></thead><tbody>
+    {% for item in integrations %}<tr><td><b>{{ item.name }}</b></td><td><span class="integrity-state {{ 'verified' if item.configured else 'recorded' }}">{{ 'Configured' if item.configured else 'Not configured' }}</span></td><td>{{ item.detail }}</td><td><code>{{ item.setting }}</code></td></tr>{% endfor %}
+    </tbody></table></div>
+    <div class="admin-actions operations-actions"><form method="post">{{ csrf_field() }}<input type="hidden" name="action" value="test_email"><button class="button secondary" type="submit">Send test e-mail to {{ current_user.email or 'my address' }}</button></form></div>
+  </section>
+  <section class="panel"><div class="section-head"><div><p class="eyebrow">ENCRYPTED BACKUP</p><h2>Backups and audit anchoring</h2><p class="panel-intro">Each backup encrypts the database snapshot, evidence and reports with AES-256-GCM before upload and stores a signed manifest that anchors the latest audit-chain hash of every case. {% if backup_interval_hours %}Scheduled every {{ '%g'|format(backup_interval_hours) }} hours.{% else %}Scheduling is off; set AI_DFIR_BACKUP_INTERVAL_HOURS to enable it.{% endif %} Restore with <code>python backup_evidence.py restore</code> while the application is stopped.</p></div></div>
+    <div class="admin-actions operations-actions">
+      <form method="post">{{ csrf_field() }}<input type="hidden" name="action" value="backup_now"><button class="button" type="submit" {% if not backup_configured %}disabled{% endif %}>Create backup now</button></form>
+      <form method="post">{{ csrf_field() }}<input type="hidden" name="action" value="verify_anchor"><button class="button secondary" type="submit" {% if not backup_configured %}disabled{% endif %}>Verify audit log against latest backup</button></form>
+    </div>
+    {% if backup_runs %}<div class="table-wrap"><table id="backup-table"><thead><tr><th>Run</th><th>Trigger</th><th>Status</th><th>Started (UTC)</th><th>Completed (UTC)</th><th>Backup ID</th><th>Files</th><th>Anchored cases</th><th>Error</th></tr></thead><tbody>
+    {% for run in backup_runs %}<tr><td>#{{ run.id }}</td><td>{{ run.trigger|title }} · {{ run.actor }}</td><td><span class="integrity-state {{ 'verified' if run.status == 'complete' else 'failed' if run.status == 'failed' else 'recorded' }}">{{ run.status|title }}</span></td><td>{{ run.started_at[:19].replace("T", " ") }}</td><td>{{ run.completed_at[:19].replace("T", " ") or '—' }}</td><td><code>{{ run.backup_id or '—' }}</code></td><td>{{ run.file_count }}</td><td>{{ run.anchored_cases }}</td><td>{{ run.error or '—' }}</td></tr>{% endfor %}
+    </tbody></table></div>{% else %}<p class="empty-inline">No backups have been created from this installation.</p>{% endif %}
+  </section>
+</main>
+</body>
+</html>

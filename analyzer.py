@@ -94,8 +94,16 @@ def parse_evidence(path, original_name):
             })
     return events
 
-def analyze_evidence(events):
+DEFAULT_CONTAMINATION = 0.10
+MIN_CONTAMINATION = 0.01
+MAX_CONTAMINATION = 0.20
+
+
+def analyze_evidence(events, contamination=DEFAULT_CONTAMINATION):
     """Apply transparent rules plus optional unsupervised anomaly scoring."""
+    contamination = float(contamination)
+    if not MIN_CONTAMINATION <= contamination <= MAX_CONTAMINATION:
+        raise ValueError("Contamination must be between 0.01 and 0.20.")
     enriched = []
     failed_by_ip = Counter()
     ports_by_ip = defaultdict(set)
@@ -125,26 +133,25 @@ def analyze_evidence(events):
     model_error = None
     try:
         if len(numeric_rows) >= 12 and len({tuple(x) for x in numeric_rows}) >= 4:
+            import numpy as np
             from sklearn.ensemble import IsolationForest
-            model = IsolationForest(contamination=0.10, random_state=42)
-            model.fit(numeric_rows)
-            anomaly_scores = (-model.score_samples(numeric_rows)).tolist()
+            model = IsolationForest(contamination=contamination, random_state=42)
+            matrix = np.asarray(numeric_rows, dtype=float)
+            model.fit(matrix)
+            scores = -model.score_samples(matrix)
+            anomaly_scores = scores.tolist()
             anomaly_threshold = float(-model.offset_)
-            labels = model.predict(numeric_rows)
-            anomaly_indexes = {i for i, label in enumerate(labels) if label == -1}
-            medians = [
-                float(sorted(row[column] for row in numeric_rows)[len(numeric_rows) // 2])
-                for column in range(2)
+            anomaly_indexes = {int(i) for i in np.flatnonzero(scores > anomaly_threshold)}
+            medians = np.sort(matrix, axis=0)[len(matrix) // 2]
+            columns = []
+            for column in range(2):
+                baseline = matrix.copy()
+                baseline[:, column] = medians[column]
+                columns.append(scores - (-model.score_samples(baseline)))
+            feature_contributions = [
+                {"bytes": float(columns[0][index]), "port": float(columns[1][index])}
+                for index in range(len(matrix))
             ]
-            for index, row in enumerate(numeric_rows):
-                contributions = {}
-                for column, name in enumerate(("bytes", "port")):
-                    baseline = list(row)
-                    baseline[column] = medians[column]
-                    contributions[name] = float(
-                        anomaly_scores[index] - (-model.score_samples([baseline])[0])
-                    )
-                feature_contributions.append(contributions)
     except Exception as exc:
         logger.exception("Isolation Forest scoring or explanation failed.")
         anomaly_indexes = set()
@@ -220,6 +227,7 @@ def analyze_evidence(events):
                 "name": "Isolation Forest",
                 "anomaly_score": float(anomaly_scores[i]),
                 "threshold": anomaly_threshold,
+                "contamination": contamination,
                 "features": {
                     "bytes": numeric_rows[i][0],
                     "port": numeric_rows[i][1],

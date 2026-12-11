@@ -380,7 +380,7 @@ class AuthenticationTests(unittest.TestCase):
         other_case = application.create_case(
             application.DB_PATH, "Other review case", "", other_id
         )
-        owner_events = add_events(
+        owner_events, _ = add_events(
             application.DB_PATH,
             owner_case,
             [
