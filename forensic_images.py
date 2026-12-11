@@ -13,9 +13,27 @@ class ForensicImageError(Exception):
 
 ANALYSIS_TOOLS = ("img_stat", "img_cat", "mmls", "fsstat", "fls")
 RECOVERY_TOOLS = ("tsk_recover",)
+BUNDLED_TSK_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "sleuthkit", "bin")
+
+
+def _add_tsk_to_path():
+    """Prefer AI_DFIR_TSK_BIN, then the copy bundled in tools/sleuthkit, then the system PATH."""
+    configured = os.environ.get("AI_DFIR_TSK_BIN", "").strip()
+    candidate = next((path for path in (configured, BUNDLED_TSK_BIN) if path and os.path.isdir(path)), None)
+    if candidate is None:
+        return None
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    if not any(os.path.normcase(os.path.abspath(e)) == os.path.normcase(candidate) for e in entries if e):
+        os.environ["PATH"] = candidate + os.pathsep + os.environ.get("PATH", "")
+    return candidate
+
+
+TSK_BIN = _add_tsk_to_path()
 
 
 def require_tools(names):
+    # Re-check on every call so tools installed after the server started are picked up.
+    _add_tsk_to_path()
     missing = [name for name in names if shutil.which(name) is None]
     if missing:
         raise ForensicImageError(
